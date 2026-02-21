@@ -4,7 +4,6 @@ use std::{
 	time::Duration,
 };
 
-use chrono::Datelike;
 use futures::lock::Mutex;
 use hap::{
 	Config as HapConfig, HapType, MacAddress, Pin, Result,
@@ -95,17 +94,6 @@ impl SolarMonitor {
 			},
 		)?;
 
-		let export_today_sensor = LightSensorAccessory::new(
-			4,
-			AccessoryInformation {
-				name: String::from("Export Today"),
-				manufacturer: String::from("DomSoft"),
-				model: String::from("Solar export for all of today in kWh"),
-				serial_number: String::from("SOLARSENSOR3"),
-				..Default::default()
-			},
-		)?;
-
 		let mut storage = FileStorage::current_dir().await?;
 
 		let config = match storage.load_config().await {
@@ -132,8 +120,6 @@ impl SolarMonitor {
 		server.add_accessory(bridge).await?;
 		let production_ptr = server.add_accessory(production_sensor).await?;
 		let export_ptr = server.add_accessory(export_sensor).await?;
-		let export_today_ptr = server.add_accessory(export_today_sensor).await?;
-
 		let handle = server.run_handle();
 		info!("HomeKit bridge started - pair with PIN {:?}", self.config.pin);
 
@@ -141,25 +127,8 @@ impl SolarMonitor {
 		info!("Starting polling inverters every {}s", self.config.interval.as_secs());
 		let poller = async move {
 			let mut interval = tokio::time::interval(self.config.interval);
-			let mut export_kwh_today: f64 = 0.0;
-			let mut last_export_watts: Option<i32> = None;
-			let mut last_tick = tokio::time::Instant::now();
-			let mut last_date = chrono::Local::now().ordinal();
-
 			loop {
 				interval.tick().await;
-				let now = tokio::time::Instant::now();
-				let elapsed_secs = (now - last_tick).as_secs_f64();
-				last_tick = now;
-
-				// Reset daily accumulator when the date changes (before accumulating)
-				let today = chrono::Local::now().ordinal();
-				if today != last_date {
-					info!("Day changed: export today was {export_kwh_today:.2}kWh");
-					export_kwh_today = 0.0;
-					last_export_watts = None;
-					last_date = today;
-				}
 
 				// Read all inverters for production watts.
 				// The meter inverter also reads register 5600 in the same connection.
@@ -191,39 +160,21 @@ impl SolarMonitor {
 						// Negative = exporting, positive = importing. Negate so positive = export.
 						let export = (-watts).max(0);
 						info!("Grid meter: {watts}W (export: {export}W)");
-
-						// Accumulate daily export kWh (trapezoidal integration using actual elapsed time)
-						if let Some(prev) = last_export_watts {
-							let avg_watts = (prev as f64 + export as f64) / 2.0;
-							let kwh_increment = avg_watts * elapsed_secs / 3600.0;
-							export_kwh_today += kwh_increment;
-						}
-						last_export_watts = Some(export);
-
 						export
 					},
 					None => {
 						warn!("Meter read unavailable this cycle");
-						// Don't update last_export_watts — skip integration next tick rather
-						// than integrating against a fake zero.
-						last_export_watts = None;
 						0
 					},
 				};
 
-				info!(
-					"REPORT: Production RL: {total_watts}W | Export RL: {export_watts}W | Export today: {export_kwh_today:.2}kWh"
-				);
+				info!("REPORT: Production RL: {total_watts}W | Export RL: {export_watts}W");
 
 				if let Err(error) = Self::set_lux(&production_ptr, Self::clamp_lux(total_watts as f64)).await {
 					error!("failed to update production: {error}");
 				}
 				if let Err(error) = Self::set_lux(&export_ptr, Self::clamp_lux(export_watts as f64)).await {
 					error!("failed to update export: {error}");
-				}
-				// Export today in lux: kWh * 100 (so 5.2kWh = 520 lux)
-				if let Err(error) = Self::set_lux(&export_today_ptr, Self::clamp_lux(export_kwh_today * 100.0)).await {
-					error!("failed to update export today: {error}");
 				}
 			}
 
