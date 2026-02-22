@@ -209,25 +209,14 @@ impl SolarMonitor {
 
 		// Register 5008-5009: Total active power (I32, word-swapped, watts)
 		// Works on SG string inverters.
-		// Falls back to 5018 (U16, total active power, watts) for inverters that
-		// don't support 5008 (e.g. some SH hybrid models).
+		// Falls back to 5016-5017 (U32, word-swapped, total DC power from PV panels, watts) for
+		// inverters that don't support 5008 (e.g. SH hybrid models).
 		let power_watts = match modbus.read_input_registers(5008, 2).await? {
-			Ok(registers) => {
-				let watts = Self::decode_i32_word_swap(registers[0], registers[1]);
-				if watts != 0 {
-					watts
-				} else {
-					// 5008 returned 0, try 5018 (single U16 active power) as fallback
-					match modbus.read_input_registers(5018, 1).await? {
-						Ok(registers) => registers[0] as i32,
-						Err(_) => 0,
-					}
-				}
-			},
+			Ok(registers) => Self::decode_i32_word_swap(registers[0], registers[1]),
 			Err(_) => {
-				// 5008 not supported, try 5018 (single U16 active power)
-				match modbus.read_input_registers(5018, 1).await? {
-					Ok(registers) => registers[0] as i32,
+				// 5008 not supported (e.g. SH hybrid models).
+				match modbus.read_input_registers(5016, 2).await? {
+					Ok(registers) => Self::decode_i32_word_swap(registers[0], registers[1]),
 					Err(_) => 0,
 				}
 			},
