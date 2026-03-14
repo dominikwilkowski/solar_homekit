@@ -82,9 +82,10 @@ kill <pid>
 DSM > Control Panel > Task Scheduler<br>
 Create > Triggered Task > User-defined script<br>
 General:
-	- name: `Solar HomeKit`
-	- user: `root`
-	- event: `Boot-up`
+- name: `Solar HomeKit`
+- user: `root`
+- event: `Boot-up`
+
 Task Settings script:
 
 ```sh
