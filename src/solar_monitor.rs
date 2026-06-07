@@ -33,6 +33,7 @@ pub struct Config {
 	pub host: IpAddr,
 	pub device_id: [u8; 6],
 	pub interval: Duration,
+	pub read_timeout: Duration,
 }
 
 impl Default for Config {
@@ -45,6 +46,7 @@ impl Default for Config {
 			host: IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
 			device_id: [10, 20, 30, 40, 50, 60],
 			interval: Duration::from_secs(10),
+			read_timeout: Duration::from_secs(5),
 		}
 	}
 }
@@ -124,6 +126,7 @@ impl SolarMonitor {
 		info!("HomeKit bridge started - pair with PIN {:?}", self.config.pin);
 
 		let inverter_addrs = self.config.inverters.clone();
+		let read_timeout = self.config.read_timeout;
 		info!("Starting polling inverters every {}s", self.config.interval.as_secs());
 		let poller = async move {
 			let mut interval = tokio::time::interval(self.config.interval);
@@ -136,7 +139,13 @@ impl SolarMonitor {
 				for (index, addr) in inverter_addrs.iter().enumerate() {
 					let addr = *addr;
 					let read_meter = addr == self.config.meter_ip;
-					tasks.spawn(async move { (index, Self::read_inverter(addr, read_meter).await) });
+					tasks.spawn(async move {
+						let result = match tokio::time::timeout(read_timeout, Self::read_inverter(addr, read_meter)).await {
+							Ok(inner) => inner,
+							Err(_) => Err(format!("modbus read timed out after {}s", read_timeout.as_secs()).into()),
+						};
+						(index, result)
+					});
 				}
 
 				let mut readings: Vec<Option<Reading>> = vec![None; inverter_addrs.len()];
@@ -251,5 +260,67 @@ impl SolarMonitor {
 		let characteristic =
 			service.get_mut_characteristic(HapType::CurrentLightLevel).expect("missing lux characteristic");
 		characteristic.set_value(serde_json::Value::from(value)).await
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::SolarMonitor;
+
+	#[test]
+	fn decode_i32_word_swap_zero() {
+		assert_eq!(SolarMonitor::decode_i32_word_swap(0x0000, 0x0000), 0);
+	}
+
+	#[test]
+	fn decode_i32_word_swap_positive() {
+		// Sungrow sends low-word first: (high << 16) | low
+		assert_eq!(SolarMonitor::decode_i32_word_swap(0x5678, 0x1234), 0x1234_5678);
+	}
+
+	#[test]
+	fn decode_i32_word_swap_realistic_production_watts() {
+		// 1500 W = 0x0000_05DC, so low_word = 0x05DC, high_word = 0x0000
+		assert_eq!(SolarMonitor::decode_i32_word_swap(0x05DC, 0x0000), 1500);
+	}
+
+	#[test]
+	fn decode_i32_word_swap_minus_one() {
+		// 0xFFFF_FFFF as i32 = -1. Proves the as-cast preserves the sign bit.
+		assert_eq!(SolarMonitor::decode_i32_word_swap(0xFFFF, 0xFFFF), -1);
+	}
+
+	#[test]
+	fn decode_i32_word_swap_realistic_export_watts() {
+		// -2500 W (exporting) as i32 = 0xFFFF_F63C, so low = 0xF63C, high = 0xFFFF.
+		// Critical: if word order or sign handling is wrong, export silently reads as massive import.
+		assert_eq!(SolarMonitor::decode_i32_word_swap(0xF63C, 0xFFFF), -2500);
+	}
+
+	#[test]
+	fn clamp_lux_floors_zero() {
+		assert_eq!(SolarMonitor::clamp_lux(0.0), 0.0001);
+	}
+
+	#[test]
+	fn clamp_lux_floors_negative() {
+		assert_eq!(SolarMonitor::clamp_lux(-1234.5), 0.0001);
+	}
+
+	#[test]
+	fn clamp_lux_passes_small_positive() {
+		assert_eq!(SolarMonitor::clamp_lux(0.5), 0.5);
+	}
+
+	#[test]
+	fn clamp_lux_passes_typical_value() {
+		assert_eq!(SolarMonitor::clamp_lux(1500.0), 1500.0);
+	}
+
+	#[test]
+	fn clamp_lux_does_not_cap_upper_bound() {
+		// HomeKit lux range is documented as 0.0001–100000, but clamp_lux only floors.
+		// This test documents current behavior — change it if upper clamping is added.
+		assert_eq!(SolarMonitor::clamp_lux(500_000.0), 500_000.0);
 	}
 }
