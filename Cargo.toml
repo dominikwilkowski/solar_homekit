@@ -1,14 +1,19 @@
-[package]
-name = "solar_homekit"
-version = "1.0.0"
-edition = "2024"
-default-run = "solar_homekit"
+[workspace]
+resolver = "3"
+members = ["crates/irrigation_homekit", "crates/shared", "crates/solar_homekit"]
+# The vendored fork is a dependency, not ours to lint, format or test.
+exclude = ["crates/hap-rs"]
 
-[dependencies]
+[workspace.package]
+edition = "2024"
+
+[workspace.dependencies]
+hap = { path = "crates/hap-rs" }
+shared = { path = "crates/shared" }
+
 env_logger = "0.11"
 futures = "0.3"
-hap = { path = "hap-rs" }
 log = "0.4"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
-tokio-modbus = "0.17"

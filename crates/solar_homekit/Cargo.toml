@@ -1,0 +1,11 @@
+[package]
+name = "solar_homekit"
+version = "1.0.0"
+edition.workspace = true
+
+[dependencies]
+hap.workspace = true
+log.workspace = true
+shared.workspace = true
+tokio.workspace = true
+tokio-modbus = "0.17"

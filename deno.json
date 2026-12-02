@@ -1,0 +1,7 @@
+{
+	"fmt": {
+		"include": ["**/*.md"],
+		"exclude": ["target/", "crates/hap-rs/"],
+		"proseWrap": "preserve"
+	}
+}

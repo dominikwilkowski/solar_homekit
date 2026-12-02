@@ -1,0 +1,2 @@
+# Vendored fork: keep its formatting so the diff to upstream stays readable.
+disable_all_formatting = true

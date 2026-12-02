@@ -1,19 +1,12 @@
 use std::{
 	net::{IpAddr, Ipv4Addr, SocketAddr},
-	sync::Arc,
+	path::PathBuf,
 	time::Duration,
 };
 
-use futures::lock::Mutex;
-use hap::{
-	Config as HapConfig, HapType, MacAddress, Pin, Result,
-	accessory::{
-		AccessoryCategory, AccessoryInformation, HapAccessory, bridge::BridgeAccessory, light_sensor::LightSensorAccessory,
-	},
-	server::{IpServer, Server},
-	storage::{FileStorage, Storage},
-};
+use hap::{HapType, accessory::light_sensor::LightSensorAccessory};
 use log::{error, info, warn};
+use shared::{Accessory, Bridge, BridgeConfig, information};
 use tokio_modbus::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -61,69 +54,31 @@ impl SolarMonitor {
 	}
 
 	pub async fn start(&self) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
-		env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+		// Every value here is part of the existing pairing. Changing one means re-adding the bridge in Home.
+		let bridge = Bridge::start(BridgeConfig {
+			name: self.config.name.clone(),
+			serial_number: String::from("SOLARBRIDGE0"),
+			pin: self.config.pin,
+			host: self.config.host,
+			port: 32000,
+			device_id: self.config.device_id,
+			data_dir: PathBuf::from("data"),
+		})
+		.await?;
 
-		let bridge = BridgeAccessory::new(
-			1,
-			AccessoryInformation {
-				name: self.config.name.clone(),
-				manufacturer: String::from("DomSoft"),
-				model: String::from("DomSoft Bridge"),
-				serial_number: String::from("SOLARBRIDGE0"),
-				..Default::default()
-			},
-		)?;
-
-		let production_sensor = LightSensorAccessory::new(
-			2,
-			AccessoryInformation {
-				name: String::from("Production Real-time"),
-				manufacturer: String::from("DomSoft"),
-				model: String::from("Solar production in real time in watts"),
-				serial_number: String::from("SOLARSENSOR1"),
-				..Default::default()
-			},
-		)?;
-
-		let export_sensor = LightSensorAccessory::new(
-			3,
-			AccessoryInformation {
-				name: String::from("Export Real-time"),
-				manufacturer: String::from("DomSoft"),
-				model: String::from("Solar export in real time in watts"),
-				serial_number: String::from("SOLARSENSOR2"),
-				..Default::default()
-			},
-		)?;
-
-		let mut storage = FileStorage::current_dir().await?;
-
-		let config = match storage.load_config().await {
-			Ok(mut config) => {
-				config.host = self.config.host;
-				storage.save_config(&config).await?;
-				config
-			},
-			Err(_) => {
-				let config = HapConfig {
-					host: self.config.host,
-					pin: Pin::new(self.config.pin)?,
-					name: self.config.name.clone(),
-					device_id: MacAddress::from(self.config.device_id),
-					category: AccessoryCategory::Bridge,
-					..Default::default()
-				};
-				storage.save_config(&config).await?;
-				config
-			},
-		};
-
-		let server = IpServer::new(config, storage).await?;
-		server.add_accessory(bridge).await?;
-		let production_ptr = server.add_accessory(production_sensor).await?;
-		let export_ptr = server.add_accessory(export_sensor).await?;
-		let handle = server.run_handle();
-		info!("HomeKit bridge started - pair with PIN {:?}", self.config.pin);
+		let production_ptr = bridge
+			.add(LightSensorAccessory::new(
+				2,
+				information("Production Real-time", "Solar production in real time in watts", "SOLARSENSOR1"),
+			)?)
+			.await?;
+		let export_ptr = bridge
+			.add(LightSensorAccessory::new(
+				3,
+				information("Export Real-time", "Solar export in real time in watts", "SOLARSENSOR2"),
+			)?)
+			.await?;
+		let handle = bridge.run();
 
 		let inverter_addrs = self.config.inverters.clone();
 		let read_timeout = self.config.read_timeout;
@@ -192,7 +147,8 @@ impl SolarMonitor {
 			Ok(())
 		};
 
-		futures::try_join!(handle, poller)?;
+		let served = async { handle.await.map_err(shared::Error::from) };
+		tokio::try_join!(served, poller)?;
 		Ok(())
 	}
 
@@ -254,12 +210,8 @@ impl SolarMonitor {
 	}
 
 	/// Set the KWH as lux for the sensor
-	async fn set_lux(sensor_ptr: &Arc<Mutex<Box<dyn HapAccessory>>>, value: f64) -> Result<()> {
-		let mut accessory = sensor_ptr.lock().await;
-		let service = accessory.get_mut_service(HapType::LightSensor).expect("missing LightSensor service");
-		let characteristic =
-			service.get_mut_characteristic(HapType::CurrentLightLevel).expect("missing lux characteristic");
-		characteristic.set_value(serde_json::Value::from(value)).await
+	async fn set_lux(sensor_ptr: &Accessory, value: f64) -> shared::Result<()> {
+		shared::set_value(sensor_ptr, HapType::LightSensor, HapType::CurrentLightLevel, value).await
 	}
 }
 
