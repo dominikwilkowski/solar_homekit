@@ -2,6 +2,7 @@
 
 use std::{
 	fs::{self, File, TryLockError},
+	mem::ManuallyDrop,
 	net::IpAddr,
 	path::{Path, PathBuf},
 	sync::Arc,
@@ -24,6 +25,9 @@ pub type Accessory = Arc<Mutex<Box<dyn HapAccessory>>>;
 
 const MANUFACTURER: &str = "DomSoft";
 
+/// The version of the daemon. Home shows it as the bridge's firmware.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Everything that makes one bridge distinct from another on the same host.
 #[derive(Debug, Clone)]
 pub struct BridgeConfig {
@@ -39,7 +43,11 @@ pub struct BridgeConfig {
 
 /// A running HomeKit bridge. Holds the lock that keeps a second instance out.
 pub struct Bridge {
-	server: IpServer,
+	/// Never torn down. The mDNS responder inside it panics when it is dropped after its task, and that task is
+	/// part of the future from [`Bridge::run`], which borrows the bridge and so always goes first. It panics twice,
+	/// which aborts the process: a daemon that was asked to stop would end as a crash, and one that failed would
+	/// never get to say why. A bridge only ends with its process, so there is nothing to give back.
+	server: ManuallyDrop<IpServer>,
 	data_dir: PathBuf,
 	_lock: File,
 }
@@ -47,44 +55,43 @@ pub struct Bridge {
 impl Bridge {
 	/// Start logging, take the instance lock, load or create the pairing data and bring the bridge up.
 	pub async fn start(config: BridgeConfig) -> Result<Self> {
-		env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+		// Only the first bridge in a process gets to set up logging.
+		let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
 			.format_timestamp_millis()
-			.init();
+			.try_init();
 
 		let data_dir = std::env::current_dir()?.join(&config.data_dir);
 		fs::create_dir_all(&data_dir)?;
 		let lock = Self::lock(&data_dir)?;
 
 		let mut storage = FileStorage::new(&data_dir).await?;
-		let hap_config = match storage.load_config().await {
+		let mut hap_config = match storage.load_config().await {
 			Ok(mut hap_config) => {
 				hap_config.host = config.host;
-				storage.save_config(&hap_config).await?;
 				hap_config
 			},
-			Err(_) => {
-				let hap_config = HapConfig {
-					host: config.host,
-					port: config.port,
-					pin: Pin::new(config.pin)?,
-					name: config.name.clone(),
-					device_id: MacAddress::from(config.device_id),
-					category: AccessoryCategory::Bridge,
-					..Default::default()
-				};
-				storage.save_config(&hap_config).await?;
-				hap_config
+			Err(_) => HapConfig {
+				host: config.host,
+				port: config.port,
+				pin: Pin::new(config.pin)?,
+				name: config.name.clone(),
+				device_id: MacAddress::from(config.device_id),
+				category: AccessoryCategory::Bridge,
+				..Default::default()
 			},
 		};
+		// A controller keeps a copy of what a bridge offers, and only reads it again when this number went up.
+		if upgraded(&data_dir)? {
+			hap_config.configuration_number += 1;
+		}
+		storage.save_config(&hap_config).await?;
 
 		let server = IpServer::new(hap_config, storage).await?;
-		server
-			.add_accessory(BridgeAccessory::new(1, information(&config.name, "DomSoft Bridge", &config.serial_number))?)
-			.await?;
-		info!("HomeKit bridge started - pair with PIN {:?}", config.pin);
+		server.add_accessory(BridgeAccessory::new(1, bridge_information(&config.name, &config.serial_number))?).await?;
+		info!("HomeKit bridge {VERSION} started - pair with PIN {:?}", config.pin);
 
 		Ok(Bridge {
-			server,
+			server: ManuallyDrop::new(server),
 			data_dir,
 			_lock: lock,
 		})
@@ -118,6 +125,25 @@ impl Bridge {
 	}
 }
 
+/// What the bridge tells HomeKit about itself. It is the one accessory that carries the version: on any other,
+/// one more thing to read would shift the ids of everything after it, and automations hang on those.
+fn bridge_information(name: &str, serial_number: &str) -> AccessoryInformation {
+	AccessoryInformation {
+		firmware_revision: Some(VERSION.into()),
+		..information(name, "DomSoft Bridge", serial_number)
+	}
+}
+
+/// Whether another version ran in this folder last, or none at all. Remembers this one for the next start.
+fn upgraded(data_dir: &Path) -> Result<bool> {
+	let marker = data_dir.join("version");
+	if fs::read_to_string(&marker).is_ok_and(|last| last == VERSION) {
+		return Ok(false);
+	}
+	fs::write(&marker, VERSION)?;
+	Ok(true)
+}
+
 /// The accessory information every DomSoft accessory carries.
 pub fn information(name: &str, model: &str, serial_number: &str) -> AccessoryInformation {
 	AccessoryInformation {
@@ -142,4 +168,115 @@ pub async fn set_value(
 		.get_mut_characteristic(characteristic)
 		.ok_or_else(|| format!("missing {characteristic:?} characteristic"))?;
 	Ok(characteristic.set_value(value.into()).await?)
+}
+
+#[cfg(test)]
+mod tests {
+	use std::{net::Ipv4Addr, time::Duration};
+
+	use super::*;
+
+	/// A folder of its own for one test, removed again when the test ends.
+	struct Folder(PathBuf);
+
+	impl Folder {
+		fn new(name: &str) -> Self {
+			let path = std::env::temp_dir().join(format!("shared-{name}-{}", std::process::id()));
+			fs::create_dir_all(&path).unwrap();
+			Folder(path)
+		}
+
+		async fn bridge(&self) -> Bridge {
+			Bridge::start(BridgeConfig {
+				name: String::from("Bridge Test"),
+				serial_number: String::from("BRIDGETEST0"),
+				pin: [1, 1, 1, 2, 2, 3, 3, 3],
+				host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+				port: 0,
+				device_id: [10, 20, 30, 40, 50, 99],
+				data_dir: self.0.clone(),
+			})
+			.await
+			.unwrap()
+		}
+
+		/// The number that tells a controller whether to read the bridge again.
+		async fn configuration_number(&self) -> u64 {
+			FileStorage::new(&self.0).await.unwrap().load_config().await.unwrap().configuration_number
+		}
+	}
+
+	impl Drop for Folder {
+		fn drop(&mut self) {
+			let _ = fs::remove_dir_all(&self.0);
+		}
+	}
+
+	/// What a daemon does when it leaves: the future that serves goes first, because it borrows the bridge, and
+	/// the bridge goes after it.
+	#[tokio::test]
+	async fn a_bridge_that_has_served_can_be_dropped() {
+		let folder = Folder::new("served");
+		let bridge = folder.bridge().await;
+		{
+			let mut serving = bridge.run();
+			let served = tokio::time::timeout(Duration::from_millis(200), &mut serving).await;
+			assert!(served.is_err(), "a bridge serves until it is dropped");
+		}
+		drop(bridge);
+	}
+
+	#[test]
+	fn the_version_is_one_homekit_takes_as_firmware() {
+		let parts: Vec<&str> = VERSION.split('.').collect();
+		assert_eq!(parts.len(), 3, "{VERSION} is not x.y.z");
+		assert!(parts.iter().all(|part| part.parse::<u32>().is_ok()), "{VERSION} is not all numbers");
+	}
+
+	#[test]
+	fn the_bridge_shows_the_version_as_its_firmware() {
+		let information = bridge_information("Bridge Test", "BRIDGETEST0");
+		assert_eq!(information.firmware_revision.as_deref(), Some(VERSION));
+
+		let bridge = BridgeAccessory::new(1, information).unwrap();
+		let mut seen = std::collections::HashSet::new();
+		for service in bridge.get_services() {
+			assert!(seen.insert(service.get_id()), "service id {} used twice", service.get_id());
+			for characteristic in service.get_characteristics() {
+				assert!(seen.insert(characteristic.get_id()), "characteristic id {} used twice", characteristic.get_id());
+			}
+		}
+	}
+
+	/// The firmware is a new thing for HomeKit to read, and a controller only reads a bridge again when its
+	/// configuration number went up. The accessories keep the ids they have: automations hang on those.
+	#[test]
+	fn no_other_accessory_carries_the_version() {
+		assert_eq!(information("Switch", "Test", "TEST1").firmware_revision, None);
+	}
+
+	#[test]
+	fn only_another_version_counts_as_an_upgrade() {
+		let folder = Folder::new("upgraded");
+		assert!(upgraded(&folder.0).unwrap(), "nothing ran here before");
+		assert!(!upgraded(&folder.0).unwrap(), "the same version again");
+
+		fs::write(folder.0.join("version"), "0.0.1").unwrap();
+		assert!(upgraded(&folder.0).unwrap(), "another version ran here last");
+		assert!(!upgraded(&folder.0).unwrap(), "and now this one has");
+	}
+
+	#[tokio::test]
+	async fn a_new_version_makes_controllers_read_the_bridge_again() {
+		let folder = Folder::new("version");
+		drop(folder.bridge().await);
+		let installed = folder.configuration_number().await;
+
+		drop(folder.bridge().await);
+		assert_eq!(folder.configuration_number().await, installed, "a restart of the same version changes nothing");
+
+		fs::write(folder.0.join("version"), "0.0.1").unwrap();
+		drop(folder.bridge().await);
+		assert_eq!(folder.configuration_number().await, installed + 1, "an upgrade raises it by one");
+	}
 }

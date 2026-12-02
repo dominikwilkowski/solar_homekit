@@ -1,6 +1,6 @@
 # irrigation_homekit
 
-One button waters the whole garden. An Eve Aqua opens and closes the tap, and a Gardena Automatic Water Distributor
+One button waters the whole garden, and a tap on a zone waters just that one. An Eve Aqua opens and closes the tap, and a Gardena Automatic Water Distributor
 behind it moves on to the next outlet every time the water stops. Four outlets are connected (1, 2, 4 and 5), and they
 are zones 1 to 4 in HomeKit.
 
@@ -13,13 +13,13 @@ Nothing can sense which outlet the distributor is on. So the daemon follows four
 
 ## What appears in Home
 
-| Accessory                                             | For                                                                             |
-| ----------------------------------------------------- | ------------------------------------------------------------------------------- |
-| `Run Irrigation` switch                               | On waters all zones in turn. Off cancels: no more watering, but it walks home.  |
-| `Irrigation` sprinkler with 4 zones                   | Shows the zone in flight with a countdown. Each zone's time is set here.        |
-| `Irrigation Fault` contact sensor                     | Open means something needs your attention. Home notifies when it opens.         |
-| `Reset Irrigation Position` switch                    | "I have put the distributor on zone 1."                                         |
-| `Water`, `Water Feedback`, `Water Sync`, `Water Stop` | Plumbing for the automations below. Put them in a room of their own, hands off. |
+| Accessory                                             | For                                                                                                               |
+| ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `Run Irrigation` switch                               | On waters all zones in turn. Off cancels: no more watering, but it walks home.                                    |
+| `Irrigation` sprinkler with 4 zones                   | Shows the zone in flight with a countdown. Switch a zone on to water only that one. Each zone's time is set here. |
+| `Irrigation Fault` contact sensor                     | Open means something needs your attention. Home notifies when it opens.                                           |
+| `Reset Irrigation Position` switch                    | "I have put the distributor on zone 1."                                                                           |
+| `Water`, `Water Feedback`, `Water Sync`, `Water Stop` | Plumbing for the automations below. Put them in a room of their own, hands off.                                   |
 
 ## A run
 
@@ -29,17 +29,29 @@ little over four hours.
 
 "Walking home" is the same steps with 10 seconds of water instead of an hour.
 
-| You do                                         | What happens                                                                                        |
-| ---------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| Turn `Run Irrigation` on                       | All four zones are watered in turn. The switch turns itself off at the end.                         |
-| Turn `Run Irrigation` off during a run         | **Cancel.** The zone in flight closes and the remaining zones get a 10 second burst each.           |
-| Switch off the zone that is running or waiting | **Emergency stop.** Closes now, no more water at all. The next run walks home before it waters.     |
-| Tap a zone that is not running                 | Nothing. It springs back: the distributor cannot jump to a zone.                                    |
-| `kill` the daemon, or Ctrl-C                   | Same as the emergency stop. It exits once the valve has reported closed and 60 seconds have passed. |
-| Turn `Run Irrigation` on while it is busy      | Nothing. It springs back until the walk home is over.                                               |
+| You do                                              | What happens                                                                                        |
+| --------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| Turn `Run Irrigation` on                            | All four zones are watered in turn. The switch turns itself off at the end.                         |
+| Turn `Run Irrigation` off during a run              | **Cancel.** The zone in flight closes and the remaining zones get a 10 second burst each.           |
+| Switch off the zone that is running or waiting      | **Emergency stop.** Closes now, no more water at all. The next run walks home before it waters.     |
+| Switch a zone on                                    | Only that zone is watered, for its own time. See [One zone on its own](#one-zone-on-its-own).       |
+| `kill` the daemon, or Ctrl-C                        | Same as the emergency stop. It exits once the valve has reported closed and 60 seconds have passed. |
+| Turn `Run Irrigation` or a zone on while it is busy | Nothing. It springs back until the walk home is over.                                               |
 
 Home has no switch for the sprinkler as a whole, which is why the emergency stop sits on a zone. During a run there
 is always one to switch off: in the pause between two zones, the zone that is next shows as "Waiting".
+
+## One zone on its own
+
+Open the `Irrigation` tile and switch a zone on. Only that zone is watered, for its own time.
+
+The distributor cannot jump to a zone, so it is walked there: every zone before it gets a 10 second burst. After the
+zone, the ones that are left get a burst too, so it ends on zone 1 again. Each burst is followed by the 60 second
+pause, so zone 3 starts about two and a half minutes after the tap, and zone 4 about three and a half.
+
+On the way there the zone you tapped shows as "Waiting", and `Run Irrigation` is on until that zone is done. Everything
+else is as in a full run: turning `Run Irrigation` off cancels and walks home, and switching off a zone that is
+running or waiting is the emergency stop.
 
 ## Zone times
 
@@ -175,6 +187,9 @@ done &
 ### Files
 
 The bridge listens on port `32001` and keeps its pairing in `irrigation_data/`.
+
+The version of the daemon shows in Home as the firmware of the `Irrigation` bridge, under Home Settings > Home Hubs &
+Bridges, and in the first line it logs.
 
 `irrigation_data/state.json` holds the zone times, the position and the last fault. If it is damaged the daemon
 refuses to start rather than guess. Fix it by hand, or delete it and Reset.

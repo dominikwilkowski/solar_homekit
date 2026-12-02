@@ -48,6 +48,8 @@ impl Default for Timing {
 pub enum Input {
 	/// `Run Irrigation` was switched. Off cancels: no more watering, but the distributor is still walked home.
 	Run(bool),
+	/// A zone was switched on by itself: water only that one.
+	Zone(usize),
 	/// The emergency stop: close now and ask for no more water at all.
 	Stop,
 	/// A zone's time was changed in Home.
@@ -180,8 +182,9 @@ impl Controller {
 	pub fn handle(&mut self, now: Instant, input: Input) -> Vec<Effect> {
 		let mut effects = Vec::new();
 		match input {
-			Input::Run(true) => self.run(now, &mut effects),
+			Input::Run(true) => self.run(now, None, &mut effects),
 			Input::Run(false) => self.cancel(&mut effects),
+			Input::Zone(zone) => self.run(now, Some(zone), &mut effects),
 			Input::Stop => self.stop(now, &mut effects),
 			Input::Duration { zone, seconds } => self.duration(zone, seconds, &mut effects),
 			Input::Reset => self.reset(now, &mut effects),
@@ -245,6 +248,10 @@ impl Controller {
 				phase,
 			}) => {
 				view.run = program.wanted();
+				// A tapped zone waits from the tap until the distributor has been walked to it.
+				if let Some(zone) = program.awaited() {
+					view.zones[zone] = ZoneView::Requested;
+				}
 				if let Some(step) = program.current() {
 					view.zones[step.zone] = match *phase {
 						Phase::Syncing { .. } | Phase::Opening { .. } => ZoneView::Requested,
@@ -267,7 +274,8 @@ impl Controller {
 		view
 	}
 
-	fn run(&mut self, now: Instant, effects: &mut Vec<Effect>) {
+	/// Start a run: every zone, or `only` one of them.
+	fn run(&mut self, now: Instant, only: Option<usize>, effects: &mut Vec<Effect>) {
 		if self.task.is_some() {
 			info!("Run ignored: something is still in flight");
 			return;
@@ -279,7 +287,16 @@ impl Controller {
 
 		// The times are copied here, so a change made in Home during the run waits for the next one.
 		let durations = self.state.durations.map(|seconds| Duration::from_secs(seconds.into()));
-		let program = Program::new(start, durations, self.timing.burst);
+		let program = match only {
+			None => Program::round(start, durations, self.timing.burst),
+			Some(zone) => match durations.get(zone) {
+				Some(water) => Program::single(start, zone, *water, self.timing.burst),
+				None => {
+					warn!("Run refused: there is no zone {}", zone + 1);
+					return;
+				},
+			},
+		};
 
 		// Saved before anything else. From here until the run is over, a daemon that dies must wake up knowing
 		// that it does not know where the distributor is.
@@ -287,7 +304,10 @@ impl Controller {
 		self.state.fault = None;
 		effects.push(Effect::Persist(self.state));
 
-		info!("run accepted, starting at zone {}", start + 1);
+		match only {
+			Some(zone) => info!("run of zone {} only accepted, starting at zone {}", zone + 1, start + 1),
+			None => info!("run accepted, starting at zone {}", start + 1),
+		}
 		self.task = Some(self.sync(now, Job::Run(program), 1, effects));
 	}
 
@@ -1163,6 +1183,148 @@ mod tests {
 			assert_eq!(rig.now - cancelled, (BURST + COOLDOWN) * (ZONES - zone) as u32, "every one of them a burst");
 			assert_eq!(rig.position(), AT_HOME);
 		}
+	}
+
+	// One zone on its own
+
+	/// The steps a tap on zone 3 turns into, from home.
+	const TO_ZONE_3: [(usize, Duration); ZONES] = [(0, BURST), (1, BURST), (2, HOUR), (3, BURST)];
+
+	#[test]
+	fn a_tapped_zone_is_walked_to_watered_for_its_time_and_walked_home_from() {
+		let mut rig = Rig::home();
+		let start = rig.now;
+
+		assert_eq!(rig.feed(Input::Zone(2)), [saved(Position::Unknown, None), Effect::Sync]);
+		assert_eq!(rig.feed(Input::Reported(false)), [Effect::Water(true)]);
+
+		for (index, (zone, water)) in TO_ZONE_3.into_iter().enumerate() {
+			assert_eq!(rig.feed(Input::Reported(true)), []);
+			assert_eq!(rig.controller.view().zones[zone], ZoneView::Running { until: rig.now + water });
+			assert_eq!(rig.timer(), [Effect::Water(false)]);
+			assert_eq!(rig.feed(Input::Reported(false)), []);
+
+			let after_cooldown = rig.timer();
+			if index + 1 < TO_ZONE_3.len() {
+				assert_eq!(after_cooldown, [Effect::Water(true)]);
+			} else {
+				assert_eq!(after_cooldown, [saved(AT_HOME, None)]);
+			}
+		}
+
+		assert!(rig.idle());
+		assert_eq!(rig.now - start, HOUR + BURST * 3 + COOLDOWN * 4);
+	}
+
+	#[test]
+	fn a_tapped_zone_shows_as_waiting_until_its_turn() {
+		use ZoneView::{Off, Requested};
+
+		let mut rig = Rig::home();
+		rig.feed(Input::Zone(2));
+		let view = rig.controller.view();
+		assert_eq!(view.zones, [Requested, Off, Requested, Off], "the first burst and the tapped zone both wait");
+		assert!(view.run && view.busy, "Run Irrigation is on, so there is something to cancel with");
+
+		rig.feed(Input::Reported(false));
+		rig.feed(Input::Reported(true));
+		assert!(matches!(rig.controller.view().zones, [ZoneView::Running { .. }, Off, Requested, Off]));
+
+		// Through zones 1 and 2, up to zone 3 reporting open.
+		for _ in 0..2 {
+			rig.timer();
+			rig.feed(Input::Reported(false));
+			rig.timer();
+			rig.feed(Input::Reported(true));
+		}
+		assert_eq!(rig.zone(), Some((2, ZoneView::Running { until: rig.now + HOUR })));
+
+		// The zone's step ends with its pause, as in a full run.
+		rig.timer();
+		rig.feed(Input::Reported(false));
+		assert_eq!(rig.controller.view().zones, [Off, Off, Off, Requested], "only the burst home is still to come");
+		rig.timer();
+		let view = rig.controller.view();
+		assert!(!view.run && view.busy, "what was asked for is done, the rest is the walk home");
+	}
+
+	#[test]
+	fn a_tapped_zone_waters_for_its_own_time() {
+		let mut rig = Rig::home();
+		rig.feed(Input::Duration { zone: 1, seconds: 600 });
+		rig.feed(Input::Zone(1));
+		rig.feed(Input::Reported(false));
+
+		let start = rig.now;
+		rig.finish();
+		assert_eq!(rig.now - start, Duration::from_secs(600) + BURST * 3 + COOLDOWN * 4);
+		assert_eq!(rig.position(), AT_HOME);
+	}
+
+	#[test]
+	fn a_tapped_zone_is_reached_from_wherever_the_distributor_stands() {
+		let (mut rig, _) = Rig::boot(state(Position::Known(2), Some(Fault::AwayFromHome)));
+
+		assert_eq!(rig.feed(Input::Zone(1)), [saved(Position::Unknown, None), Effect::Sync]);
+		let effects = rig.finish();
+		assert_eq!(openings(&effects), 6, "bursts on zones 3, 4 and 1, zone 2 itself, bursts on zones 3 and 4");
+		assert_eq!(effects.last(), Some(&saved(AT_HOME, None)));
+	}
+
+	#[test]
+	fn a_zone_tap_that_cannot_be_acted_on_does_nothing_and_springs_back() {
+		let reset = || {
+			let mut rig = Rig::home();
+			rig.feed(Input::Reset);
+			rig
+		};
+		let cases: [(&str, &dyn Fn() -> Rig, usize); 4] = [
+			("the position is unknown", &|| Rig::at(Position::Unknown, Some(Fault::CloseNotConfirmed)), 2),
+			("a run is in flight", &Rig::watering, 2),
+			("a reset is being checked", &reset, 2),
+			("there is no such zone", &Rig::home, ZONES),
+		];
+
+		for (name, rig, zone) in cases {
+			let mut rig = rig();
+			let before = rig.controller.view();
+			assert_eq!(rig.feed(Input::Zone(zone)), [], "{name}: effects");
+			assert_eq!(rig.controller.view(), before, "{name}: what Home shows");
+		}
+	}
+
+	#[test]
+	fn cancelling_a_tapped_zone_walks_home_without_watering_it() {
+		let mut rig = Rig::home();
+		rig.feed(Input::Zone(2));
+		rig.feed(Input::Reported(false));
+
+		rig.feed(Input::Run(false));
+		let view = rig.controller.view();
+		assert!(!view.run);
+		assert_eq!(view.zones[2], ZoneView::Off, "the tapped zone no longer waits");
+
+		let cancelled = rig.now;
+		let effects = rig.finish();
+		assert_eq!(openings(&effects), ZONES - 1);
+		assert_eq!(rig.now - cancelled, (BURST + COOLDOWN) * ZONES as u32, "every one of them a burst");
+		assert_eq!(rig.position(), AT_HOME);
+		assert_eq!(rig.fault(), None);
+	}
+
+	#[test]
+	fn stopping_on_the_way_to_a_tapped_zone_asks_for_no_more_water() {
+		let mut rig = Rig::home();
+		rig.feed(Input::Zone(2));
+		rig.feed(Input::Reported(false));
+		rig.feed(Input::Reported(true));
+
+		assert_eq!(rig.feed(Input::Stop), [Effect::Water(false)]);
+		assert_eq!(rig.controller.view().zones[2], ZoneView::Off, "the tapped zone no longer waits");
+
+		let effects = rig.finish();
+		assert_eq!(openings(&effects), 0);
+		assert_eq!(effects.last(), Some(&saved(Position::Known(1), Some(Fault::AwayFromHome))));
 	}
 
 	// Emergency stop: no more water at all

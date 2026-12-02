@@ -116,33 +116,20 @@ impl Daemon {
 	async fn wrote(&mut self, write: Write) -> Result<()> {
 		tokio::time::sleep(SETTLE).await;
 
-		// `touched` means HomeKit changed something we show, which is then shown again as it really is.
-		let (input, touched) = match write {
-			Write::Feedback(open) => (Some(Input::Reported(open)), false),
-			Write::Plumbing(Plumbing::Water, on) => (Some(Input::Switched(on)), false),
-			Write::Plumbing(plumbing, on) => {
-				warn!("{plumbing:?} was pressed by something else");
-				if on {
-					self.panel.release(plumbing);
-				}
-				(None, false)
-			},
-			Write::Run(on) => (Some(Input::Run(on)), true),
-			Write::Reset(true) => (Some(Input::Reset), true),
-			Write::Duration { zone, seconds } => (Some(Input::Duration { zone, seconds }), true),
-			// Home has no switch for the sprinkler as a whole, so switching off the zone that is running is the
-			// emergency stop.
-			Write::Zone { zone, on: false } if self.controller.view().zones[zone] != ZoneView::Off => {
-				(Some(Input::Stop), true)
-			},
-			Write::Enabled(false) => (Some(Input::Stop), true),
-			// The distributor cannot jump to a zone, and a zone cannot be left out of its round.
-			Write::Zone { .. } | Write::ZoneEnabled { .. } | Write::Enabled(true) | Write::Reset(false) => {
-				info!("{write:?} from HomeKit is not something we do, putting it back");
-				(None, true)
-			},
-		};
+		// The plumbing is between us and the hub. Everything else is something Home shows, so whatever HomeKit
+		// made of it is shown again as it really is.
+		let touched = !matches!(write, Write::Feedback(_) | Write::Plumbing(..));
+		if let Write::Plumbing(plumbing @ (Plumbing::Sync | Plumbing::Stop), on) = write {
+			warn!("{plumbing:?} was pressed by something else");
+			if on {
+				self.panel.release(plumbing);
+			}
+		}
 
+		let input = asked(write, &self.controller.view());
+		if input.is_none() && touched {
+			info!("{write:?} from HomeKit is not something we do, putting it back");
+		}
 		let effects = input.map_or_else(Vec::new, |input| self.controller.handle(Instant::now(), input));
 		self.perform(effects, touched).await
 	}
@@ -181,5 +168,96 @@ impl Daemon {
 			}
 		}
 		Ok(true)
+	}
+}
+
+/// What a write from HomeKit asks of the controller. `None` is something we do not act on.
+fn asked(write: Write, view: &View) -> Option<Input> {
+	match write {
+		Write::Feedback(open) => Some(Input::Reported(open)),
+		Write::Plumbing(Plumbing::Water, on) => Some(Input::Switched(on)),
+		Write::Run(on) => Some(Input::Run(on)),
+		Write::Reset(true) => Some(Input::Reset),
+		Write::Duration { zone, seconds } => Some(Input::Duration { zone, seconds }),
+		Write::Zone { zone, on: true } => Some(Input::Zone(zone)),
+		// Home has no switch for the sprinkler as a whole, so switching off a zone that is running or waiting is
+		// the emergency stop.
+		Write::Zone { zone, on: false } if view.zones.get(zone).is_some_and(|shown| *shown != ZoneView::Off) => {
+			Some(Input::Stop)
+		},
+		Write::Enabled(false) => Some(Input::Stop),
+		// A zone cannot be left out of its round, and the momentary switches are pressed by nobody but us.
+		Write::Zone { .. }
+		| Write::ZoneEnabled { .. }
+		| Write::Enabled(true)
+		| Write::Reset(false)
+		| Write::Plumbing(Plumbing::Sync | Plumbing::Stop, _) => None,
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{
+		program::ZONES,
+		state::{Position, State},
+	};
+
+	/// What Home shows while the controller is in whatever state `inputs` bring it to.
+	fn view(inputs: &[Input]) -> View {
+		let state = State {
+			durations: [3600; ZONES],
+			position: Position::Known(0),
+			fault: None,
+		};
+		let now = Instant::now();
+		let (mut controller, _) = Controller::boot(state, Timing::default(), now);
+		for input in inputs {
+			controller.handle(now, *input);
+		}
+		controller.view()
+	}
+
+	#[test]
+	fn switching_a_zone_on_asks_for_that_zone_alone() {
+		for zone in 0..ZONES {
+			assert_eq!(asked(Write::Zone { zone, on: true }, &view(&[])), Some(Input::Zone(zone)));
+		}
+	}
+
+	#[test]
+	fn switching_off_a_zone_that_is_running_or_waiting_is_the_emergency_stop() {
+		let off = |zone| Write::Zone { zone, on: false };
+
+		let watering_zone_1 = view(&[Input::Run(true), Input::Reported(false), Input::Reported(true)]);
+		assert_eq!(asked(off(0), &watering_zone_1), Some(Input::Stop));
+
+		let on_the_way_to_zone_3 = view(&[Input::Zone(2), Input::Reported(false), Input::Reported(true)]);
+		assert_eq!(asked(off(0), &on_the_way_to_zone_3), Some(Input::Stop), "the burst in flight");
+		assert_eq!(asked(off(2), &on_the_way_to_zone_3), Some(Input::Stop), "the zone that waits");
+	}
+
+	#[test]
+	fn switching_off_a_zone_that_is_off_asks_for_nothing() {
+		let watering_zone_1 = view(&[Input::Run(true), Input::Reported(false), Input::Reported(true)]);
+		for zone in 1..ZONES {
+			assert_eq!(asked(Write::Zone { zone, on: false }, &watering_zone_1), None);
+		}
+		assert_eq!(asked(Write::Zone { zone: ZONES, on: false }, &watering_zone_1), None, "no such zone");
+	}
+
+	#[test]
+	fn what_home_offers_but_we_have_no_use_for_asks_for_nothing() {
+		let idle = view(&[]);
+		let unused = [
+			Write::ZoneEnabled { zone: 0, on: false },
+			Write::Enabled(true),
+			Write::Reset(false),
+			Write::Plumbing(Plumbing::Sync, true),
+			Write::Plumbing(Plumbing::Stop, true),
+		];
+		for write in unused {
+			assert_eq!(asked(write, &idle), None, "{write:?}");
+		}
 	}
 }

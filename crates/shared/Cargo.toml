@@ -1,6 +1,6 @@
 [package]
 name = "shared"
-version = "1.0.0"
+version.workspace = true
 edition.workspace = true
 
 [dependencies]
@@ -9,3 +9,6 @@ futures.workspace = true
 hap.workspace = true
 log.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
