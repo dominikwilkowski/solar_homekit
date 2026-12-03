@@ -24,7 +24,7 @@ Nothing can sense which outlet the distributor is on. So the daemon follows four
 ## A run
 
 Each zone goes through the same four steps: ask the Aqua to open, water once it reports open, ask it to close, then
-keep the water off for 60 seconds so the distributor moves on. A full run with the default hour per zone takes a
+keep the water off for 30 seconds so the distributor moves on. A full run with the default hour per zone takes a
 little over four hours.
 
 A run begins with the zone the distributor stands on and goes round from there: standing on zone 4, the order is 4,
@@ -35,7 +35,7 @@ A run begins with the zone the distributor stands on and goes round from there: 
 | Turn `Run Irrigation` on                                                   | All four zones are watered in turn. The switch turns itself off at the end.                                                        |
 | Switch a zone on                                                           | Only that zone is watered, for its own time. See [One zone on its own](#one-zone-on-its-own).                                      |
 | Turn `Run Irrigation` off, or switch off a zone that is running or waiting | **Stop.** The water closes now and nothing more is watered. The distributor rests one zone further, and the next run begins there. |
-| `kill` the daemon, or Ctrl-C                                               | Same as a stop. It exits once the valve has reported closed and 60 seconds have passed.                                            |
+| `kill` the daemon, or Ctrl-C                                               | Same as a stop. It exits once the valve has reported closed and 30 seconds have passed.                                            |
 | Turn `Run Irrigation` or a zone on while it is busy                        | Nothing. It springs back until the run, or the pause after a stop, is over.                                                        |
 
 During a run there is always a zone to switch off: in the pause between two zones, the zone that is next shows as
@@ -47,8 +47,8 @@ Open the `Irrigation` tile and switch a zone on. Only that zone is watered, for 
 stop early.
 
 The distributor cannot jump to a zone, so it is walked there: every zone between where it stands and the one you
-tapped gets a 10 second burst, each followed by the 60 second pause. From zone 1, zone 3 starts about two and a half
-minutes after the tap. If the distributor already stands on the zone you tap, it starts at once.
+tapped gets a 10 second burst, each followed by the 30 second pause. From zone 1, zone 3 starts about a minute and a half
+after the tap. If the distributor already stands on the zone you tap, it starts at once.
 
 On the way there the zone you tapped shows as "Waiting". `Run Irrigation` stays off: it is only on during a full run.
 
@@ -88,7 +88,7 @@ While the position is unknown, `Run Irrigation` springs back and nothing waters.
 3. In the Home app, tap the `Reset Irrigation Position` tile. It is an ordinary switch, in the room the `Irrigation`
    bridge was added to.
 
-The switch stays on while the daemon checks that the valve is closed and stays closed for 60 seconds. Then it turns
+The switch stays on while the daemon checks that the valve is closed and stays closed for 30 seconds. Then it turns
 itself off and the fault sensor closes. If the valve is open or opens meanwhile, the reset is refused.
 
 Using the Aqua's own button, the Eve app or an Eve schedule moves the distributor without the daemon knowing where to,
@@ -209,7 +209,7 @@ These were measured on the real Aqua, and the design leans on every one of them.
 | A request to an unreachable Aqua is dropped, not queued.                                          | Nothing opens by surprise when the batteries go back in.                                     |
 | If the daemon dies while watering, the Aqua keeps running.                                        | On start it closes an open valve, and the Aqua's own shutoff is the last net.                |
 | After a restart the hub needs up to 70 s before it relays anything, and what it misses is lost.   | The hub is asked again every 30 s until it answers.                                          |
-| Even 1 s of water moves the distributor on, and it never missed a step with a 60 s pause.         | Getting to a zone is 10 s bursts with 60 s between them, and a stop may close at any moment. |
+| Even 1 s of water moves the distributor on, and it never missed a step with a pause of 5 to 60 s. | Getting to a zone is 10 s bursts with 30 s between them, and a stop may close at any moment. |
 | A write that is refused makes HomeKit reconnect and retry, forty times in two seconds.            | Every write is accepted, and what is not acted on springs back.                              |
 | Home has no switch for the sprinkler as a whole, only one per zone.                               | A run is stopped from a zone, or from `Run Irrigation`.                                      |
 | Home shows a contact sensor only as a chip at the top of the room while it is open, with no tile. | The fault is a notification first. The reason is in the log.                                 |

@@ -6,7 +6,7 @@ exclude = ["crates/hap-rs"]
 
 [workspace.package]
 # One version for everything in here. Home shows it as the firmware of each bridge.
-version = "1.2.0"
+version = "1.3.0"
 edition = "2024"
 
 [workspace.dependencies]

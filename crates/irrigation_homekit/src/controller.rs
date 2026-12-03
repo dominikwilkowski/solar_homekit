@@ -36,7 +36,7 @@ impl Default for Timing {
 	fn default() -> Self {
 		Timing {
 			confirm: Duration::from_secs(30),
-			cooldown: Duration::from_secs(60),
+			cooldown: Duration::from_secs(30),
 			burst: Duration::from_secs(*ZONE_SECONDS.start() as u64),
 			sync_attempts: 4,
 		}
@@ -581,7 +581,7 @@ mod tests {
 
 	const HOUR: Duration = Duration::from_secs(3600);
 	const CONFIRM: Duration = Duration::from_secs(30);
-	const COOLDOWN: Duration = Duration::from_secs(60);
+	const COOLDOWN: Duration = Duration::from_secs(30);
 	const BURST: Duration = Duration::from_secs(10);
 
 	fn state(position: Position, fault: Option<Fault>) -> State {
