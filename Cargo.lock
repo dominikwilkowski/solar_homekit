@@ -767,7 +767,7 @@ dependencies = [
 
 [[package]]
 name = "irrigation_homekit"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "hap",
  "log",
@@ -1376,7 +1376,7 @@ dependencies = [
 
 [[package]]
 name = "shared"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "env_logger",
  "futures",
@@ -1442,7 +1442,7 @@ dependencies = [
 
 [[package]]
 name = "solar_homekit"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "hap",
  "log",

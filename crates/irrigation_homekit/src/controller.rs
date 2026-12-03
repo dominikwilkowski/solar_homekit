@@ -5,7 +5,7 @@
 //! Four rules run through all of it:
 //! 1. We keep the clock, HomeKit only relays.
 //! 2. Only what the Aqua reports is believed. Asking is not knowing.
-//! 3. Zone 1 is home. Everything ends there.
+//! 3. Where the distributor stands is remembered. A run begins there, and a stop simply leaves it there.
 //! 4. Never water blind. Position unknown or valve not answering: stop and wait for a human.
 
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use log::{error, info, warn};
 
 use crate::{
-	program::{HOME, Program, Step, ZONES},
+	program::{FIRST, Program, Step, ZONES},
 	state::{Fault, Position, State, ZONE_SECONDS},
 	valve::{Reported, Valve},
 };
@@ -46,11 +46,11 @@ impl Default for Timing {
 /// One thing that happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
-	/// `Run Irrigation` was switched. Off cancels: no more watering, but the distributor is still walked home.
-	Run(bool),
+	/// `Run Irrigation` was switched on: water every zone.
+	Run,
 	/// A zone was switched on by itself: water only that one.
 	Zone(usize),
-	/// The emergency stop: close now and ask for no more water at all.
+	/// Close now and ask for no more water. The distributor is left where that puts it.
 	Stop,
 	/// A zone's time was changed in Home.
 	Duration { zone: usize, seconds: u32 },
@@ -97,9 +97,9 @@ pub enum ZoneView {
 /// again: that is how a tap we do not act on springs back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct View {
-	/// `Run Irrigation`: a run is wanted.
+	/// `Run Irrigation`: a round of every zone is in flight.
 	pub run: bool,
-	/// A run, or the walk home after one, is in flight.
+	/// Any run is in flight, down to the pause after its last zone.
 	pub busy: bool,
 	pub fault: bool,
 	/// `Reset Irrigation Position`: a reset is being checked.
@@ -161,19 +161,17 @@ impl Controller {
 			task: None,
 		};
 
-		match state.position {
-			Position::Known(HOME) => {},
-			Position::Known(_) => {
-				controller.state.fault.get_or_insert(Fault::AwayFromHome);
-			},
-			Position::Unknown => {
-				controller.state.fault.get_or_insert(Fault::Interrupted);
-				controller.task = Some(controller.sync(now, Job::Recover, 1, &mut effects));
-			},
+		// Left behind by a version that still had a home zone.
+		if controller.state.fault == Some(Fault::AwayFromHome) {
+			controller.state.fault = None;
+		}
+		if state.position == Position::Unknown {
+			controller.state.fault.get_or_insert(Fault::Interrupted);
+			controller.task = Some(controller.sync(now, Job::Recover, 1, &mut effects));
 		}
 		match controller.state.fault {
 			Some(fault) => warn!("starting at {:?} with a fault: {fault}", state.position),
-			None => info!("starting at home, all well"),
+			None => info!("starting at {:?}, all well", state.position),
 		}
 
 		(controller, effects)
@@ -182,8 +180,7 @@ impl Controller {
 	pub fn handle(&mut self, now: Instant, input: Input) -> Vec<Effect> {
 		let mut effects = Vec::new();
 		match input {
-			Input::Run(true) => self.run(now, None, &mut effects),
-			Input::Run(false) => self.cancel(&mut effects),
+			Input::Run => self.run(now, None, &mut effects),
 			Input::Zone(zone) => self.run(now, Some(zone), &mut effects),
 			Input::Stop => self.stop(now, &mut effects),
 			Input::Duration { zone, seconds } => self.duration(zone, seconds, &mut effects),
@@ -215,7 +212,7 @@ impl Controller {
 		})
 	}
 
-	/// Whether a run, or the walk home after one, is in flight.
+	/// Whether a run is in flight.
 	pub fn busy(&self) -> bool {
 		matches!(self.task, Some(Task { job: Job::Run(_), .. }))
 	}
@@ -247,7 +244,7 @@ impl Controller {
 				job: Job::Run(program),
 				phase,
 			}) => {
-				view.run = program.wanted();
+				view.run = program.full();
 				// A tapped zone waits from the tap until the distributor has been walked to it.
 				if let Some(zone) = program.awaited() {
 					view.zones[zone] = ZoneView::Requested;
@@ -262,8 +259,8 @@ impl Controller {
 						Phase::Closing { .. } | Phase::Cooldown { .. } => ZoneView::Off,
 					};
 				}
-				// Switching off a zone is the emergency stop, so while the water is off between two steps the
-				// zone that is next already shows as waiting.
+				// A run is stopped by switching off a zone, so while the water is off between two steps the zone
+				// that is next already shows as waiting.
 				if let (Phase::Cooldown { .. }, Some(next)) = (phase, program.following()) {
 					view.zones[next.zone] = ZoneView::Requested;
 				}
@@ -288,7 +285,7 @@ impl Controller {
 		// The times are copied here, so a change made in Home during the run waits for the next one.
 		let durations = self.state.durations.map(|seconds| Duration::from_secs(seconds.into()));
 		let program = match only {
-			None => Program::round(start, durations, self.timing.burst),
+			None => Program::round(start, durations),
 			Some(zone) => match durations.get(zone) {
 				Some(water) => Program::single(start, zone, *water, self.timing.burst),
 				None => {
@@ -311,31 +308,6 @@ impl Controller {
 		self.task = Some(self.sync(now, Job::Run(program), 1, effects));
 	}
 
-	fn cancel(&mut self, effects: &mut Vec<Effect>) {
-		self.task = match self.task.take() {
-			Some(Task {
-				job: Job::Run(program),
-				phase: Phase::Syncing { .. },
-			}) => {
-				info!("run cancelled before any water was asked for");
-				self.unstarted(&program, effects);
-				None
-			},
-			Some(Task {
-				job: Job::Run(mut program),
-				phase,
-			}) => {
-				info!("run cancelled, walking home");
-				program.cancel(self.timing.burst);
-				Some(Task {
-					job: Job::Run(program),
-					phase,
-				})
-			},
-			other => other,
-		};
-	}
-
 	fn stop(&mut self, now: Instant, effects: &mut Vec<Effect>) {
 		self.task = match self.task.take() {
 			Some(Task {
@@ -350,7 +322,7 @@ impl Controller {
 				job: Job::Run(mut program),
 				phase,
 			}) => {
-				warn!("emergency stop");
+				info!("stopped");
 				program.stop();
 				let phase = match phase {
 					Phase::Opening { .. } | Phase::Watering { .. } => self.close(now, effects),
@@ -430,10 +402,10 @@ impl Controller {
 				phase: Phase::Watering { opened: now },
 			}),
 			(Phase::Watering { .. }, false) => {
-				// Closed, so the distributor moves on and we still know where to. Walk home from there.
+				// Closed, so the distributor moves on and we still know where to. That was the run.
 				self.raise(Fault::UnexpectedClose);
 				if let Job::Run(program) = &mut job {
-					program.cancel(self.timing.burst);
+					program.stop();
 				}
 				effects.extend(self.valve.release());
 				Some(Task {
@@ -495,7 +467,7 @@ impl Controller {
 			},
 			Phase::Cooldown { .. } => match job {
 				Job::Run(mut program) => {
-					let next = program.current().map_or(HOME, |done| (done.zone + 1) % ZONES);
+					let next = program.current().map_or(FIRST, |done| (done.zone + 1) % ZONES);
 					if program.advance().is_some() {
 						Some(self.open(now, program, effects))
 					} else {
@@ -506,7 +478,7 @@ impl Controller {
 				Job::Reset => {
 					info!("reset accepted: the distributor is taken to be on zone 1");
 					self.state.fault = None;
-					self.rest(HOME, effects);
+					self.rest(FIRST, effects);
 					None
 				},
 				Job::Recover => None,
@@ -569,13 +541,9 @@ impl Controller {
 		}
 	}
 
-	/// Come to rest on a known zone. Anywhere but home is a fault, so it is seen, and the next run walks home
-	/// before it waters.
+	/// Come to rest on a known zone. The next run begins there.
 	fn rest(&mut self, zone: usize, effects: &mut Vec<Effect>) {
 		self.state.position = Position::Known(zone);
-		if zone != HOME && self.state.fault.is_none() {
-			self.raise(Fault::AwayFromHome);
-		}
 		info!("at rest on zone {}", zone + 1);
 		effects.push(Effect::Persist(self.state));
 	}
@@ -628,7 +596,7 @@ mod tests {
 		Effect::Persist(state(position, fault))
 	}
 
-	const AT_HOME: Position = Position::Known(HOME);
+	const ZONE_1: Position = Position::Known(FIRST);
 
 	/// A way to get a controller into the phase a test is about.
 	type Start = fn() -> Rig;
@@ -650,8 +618,8 @@ mod tests {
 		}
 
 		/// Idle on zone 1 with nothing wrong.
-		fn home() -> Self {
-			Self::at(AT_HOME, None)
+		fn ready() -> Self {
+			Self::at(ZONE_1, None)
 		}
 
 		/// Idle with the valve known to be closed.
@@ -665,8 +633,8 @@ mod tests {
 		}
 
 		fn syncing() -> Self {
-			let mut rig = Self::home();
-			rig.feed(Input::Run(true));
+			let mut rig = Self::ready();
+			rig.feed(Input::Run);
 			rig
 		}
 
@@ -750,11 +718,11 @@ mod tests {
 	// A run that goes well
 
 	#[test]
-	fn a_run_waters_every_zone_in_turn_and_ends_at_home() {
-		let mut rig = Rig::home();
+	fn a_run_waters_every_zone_in_turn_and_ends_where_it_started() {
+		let mut rig = Rig::ready();
 		let start = rig.now;
 
-		assert_eq!(rig.feed(Input::Run(true)), [saved(Position::Unknown, None), Effect::Sync]);
+		assert_eq!(rig.feed(Input::Run), [saved(Position::Unknown, None), Effect::Sync]);
 		assert_eq!(rig.feed(Input::Reported(false)), [Effect::Water(true)]);
 
 		for zone in 0..ZONES {
@@ -772,7 +740,7 @@ mod tests {
 			if zone + 1 < ZONES {
 				assert_eq!(after_cooldown, [Effect::Water(true)]);
 			} else {
-				assert_eq!(after_cooldown, [saved(AT_HOME, None)]);
+				assert_eq!(after_cooldown, [saved(ZONE_1, None)]);
 			}
 		}
 
@@ -799,8 +767,8 @@ mod tests {
 
 	#[test]
 	fn the_disk_says_unknown_before_the_hub_is_even_asked() {
-		let mut rig = Rig::home();
-		let effects = rig.feed(Input::Run(true));
+		let mut rig = Rig::ready();
+		let effects = rig.feed(Input::Run);
 		assert_eq!(effects.first(), Some(&saved(Position::Unknown, None)));
 		assert_eq!(openings(&rig.finish()), ZONES);
 	}
@@ -813,15 +781,11 @@ mod tests {
 		assert_eq!(rig.zone(), Some((0, ZoneView::Requested)));
 	}
 
-	/// Home has no switch for the sprinkler as a whole. Switching off a zone is the emergency stop, so while more
-	/// water is to come there must always be a zone to switch off.
+	/// A run is stopped by switching off a zone, so while more water is to come there is always one to switch off.
 	#[test]
 	fn while_more_water_is_to_come_a_zone_shows_as_waiting() {
 		let mut rig = Rig::cooldown();
 		assert_eq!(rig.zone(), Some((1, ZoneView::Requested)));
-
-		rig.feed(Input::Run(false));
-		assert_eq!(rig.zone(), Some((1, ZoneView::Requested)), "a burst is still water");
 
 		rig.feed(Input::Stop);
 		assert_eq!(rig.zone(), None, "nothing more is coming");
@@ -847,13 +811,13 @@ mod tests {
 		};
 		let unanswered_after_a_crash = || Rig::boot(state(Position::Unknown, None)).0;
 		let reset = || {
-			let mut rig = Rig::home();
+			let mut rig = Rig::ready();
 			rig.feed(Input::Reset);
 			rig
 		};
 
 		let cases: [(&str, &dyn Fn() -> Rig, bool); 9] = [
-			("idle", &Rig::home, true),
+			("idle", &Rig::ready, true),
 			("syncing for a run", &Rig::syncing, false),
 			("watering", &Rig::watering, false),
 			("cooldown", &Rig::cooldown, false),
@@ -911,9 +875,9 @@ mod tests {
 
 	#[test]
 	fn a_new_run_clears_the_old_fault() {
-		let mut rig = Rig::at(AT_HOME, Some(Fault::UnexpectedClose));
+		let mut rig = Rig::at(ZONE_1, Some(Fault::UnexpectedClose));
 		assert!(rig.controller.view().fault);
-		rig.feed(Input::Run(true));
+		rig.feed(Input::Run);
 		assert!(!rig.controller.view().fault);
 	}
 
@@ -962,7 +926,7 @@ mod tests {
 				idle: false,
 			},
 			Case {
-				name: "closed while watering: take the request back and walk home",
+				name: "closed while watering: take the request back, and that was the run",
 				rig: Rig::watering,
 				input: Some(Input::Reported(false)),
 				effects: vec![Effect::Water(false)],
@@ -1017,7 +981,7 @@ mod tests {
 			},
 			Case {
 				name: "opened while idle: leave it alone, position lost",
-				rig: Rig::home,
+				rig: Rig::ready,
 				input: Some(Input::Reported(true)),
 				effects: vec![lost(Fault::UnexpectedOpen)],
 				fault: Some(Fault::UnexpectedOpen),
@@ -1026,11 +990,11 @@ mod tests {
 			},
 			Case {
 				name: "a closed report while idle means nothing",
-				rig: Rig::home,
+				rig: Rig::ready,
 				input: Some(Input::Reported(false)),
 				effects: vec![],
 				fault: None,
-				position: AT_HOME,
+				position: ZONE_1,
 				idle: true,
 			},
 		];
@@ -1056,143 +1020,45 @@ mod tests {
 			assert_eq!(rig.timer(), [Effect::Sync]);
 		}
 
-		// No water was asked for, so the distributor is still at home.
-		assert_eq!(rig.timer(), [saved(AT_HOME, Some(Fault::SyncFailed))]);
+		// No water was asked for, so the distributor has not moved.
+		assert_eq!(rig.timer(), [saved(ZONE_1, Some(Fault::SyncFailed))]);
 		assert!(rig.idle());
 	}
 
 	#[test]
-	fn after_an_unexpected_close_the_rest_is_bursts_and_the_fault_stays() {
+	fn after_an_unexpected_close_no_more_water_is_asked_for_and_the_fault_stays() {
 		let mut rig = Rig::watering();
 		rig.pass(Duration::from_secs(600));
 		rig.feed(Input::Reported(false));
-		assert!(!rig.controller.view().run, "the run is no longer wanted");
-		assert!(rig.controller.view().busy);
+		let view = rig.controller.view();
+		assert!(!view.run, "the run is over");
+		assert!(view.busy, "but the distributor is still moving on");
 
 		let before = rig.now;
-		let effects = rig.finish();
-		assert_eq!(openings(&effects), ZONES - 1);
-		assert_eq!(effects.last(), Some(&saved(AT_HOME, Some(Fault::UnexpectedClose))));
-		assert_eq!(rig.now - before, COOLDOWN + (BURST + COOLDOWN) * 3);
-	}
-
-	#[test]
-	fn a_fault_on_the_walk_home_ends_it() {
-		let mut rig = Rig::watering();
-		rig.feed(Input::Reported(false));
-		rig.timer();
-		assert_eq!(rig.zone(), Some((1, ZoneView::Requested)));
-
 		assert_eq!(
-			rig.timer(),
-			[
-				Effect::Water(false),
-				saved(Position::Unknown, Some(Fault::OpenNotConfirmed)),
-				Effect::Sync
-			]
+			rig.finish(),
+			[saved(Position::Known(1), Some(Fault::UnexpectedClose))],
+			"it closed, so the distributor moved on by one"
 		);
-		assert!(!rig.controller.busy(), "the run is over");
-		assert_eq!(openings(&rig.finish()), 0);
-		assert_eq!(rig.position(), Position::Unknown);
+		assert_eq!(rig.now - before, COOLDOWN);
 	}
 
 	#[test]
 	fn an_unexpected_open_is_saved_once() {
-		let mut rig = Rig::home();
+		let mut rig = Rig::ready();
 		assert_eq!(rig.feed(Input::Reported(true)).len(), 1);
 		rig.feed(Input::Reported(false));
 		assert_eq!(rig.feed(Input::Reported(true)), []);
 	}
 
-	// Cancel: no more watering, but still walk home
-
-	#[test]
-	fn cancel_in_every_phase_ends_at_home_without_a_fault() {
-		let cases: [(&str, Start, usize); 5] = [
-			("syncing", Rig::syncing, 0),
-			("opening", Rig::opening, 3),
-			("watering", Rig::watering, 3),
-			("closing", Rig::closing, 3),
-			("cooldown", Rig::cooldown, 3),
-		];
-
-		for (name, rig, bursts) in cases {
-			let mut rig = rig();
-			rig.feed(Input::Run(false));
-			assert!(!rig.controller.view().run, "{name}: Run is shown off at once");
-
-			let effects = rig.finish();
-			assert_eq!(openings(&effects), bursts, "{name}: openings after the cancel");
-			assert_eq!(rig.position(), AT_HOME, "{name}: position");
-			assert_eq!(rig.fault(), None, "{name}: fault");
-		}
-	}
-
-	#[test]
-	fn cancel_before_any_water_was_asked_for_ends_at_once() {
-		let mut rig = Rig::syncing();
-		assert_eq!(rig.feed(Input::Run(false)), [saved(AT_HOME, None)]);
-		assert!(rig.idle());
-	}
-
-	#[test]
-	fn cancel_while_opening_still_waits_for_the_valve_then_makes_it_a_burst() {
-		let mut rig = Rig::opening();
-		assert_eq!(rig.feed(Input::Run(false)), []);
-		assert_eq!(rig.zone(), Some((0, ZoneView::Requested)));
-
-		rig.feed(Input::Reported(true));
-		assert_eq!(rig.controller.deadline(), Some(rig.now + BURST));
-	}
-
-	#[test]
-	fn cancel_early_in_a_zone_lets_the_burst_finish() {
-		let mut rig = Rig::watering();
-		let opened = rig.now;
-		rig.pass(Duration::from_secs(3));
-		rig.feed(Input::Run(false));
-		assert_eq!(rig.controller.deadline(), Some(opened + BURST));
-		assert_eq!(rig.zone(), Some((0, ZoneView::Running { until: opened + BURST })));
-	}
-
-	#[test]
-	fn cancel_late_in_a_zone_closes_it_now() {
-		let mut rig = Rig::watering();
-		rig.pass(Duration::from_secs(600));
-		rig.feed(Input::Run(false));
-		assert!(rig.controller.deadline().unwrap() <= rig.now);
-		assert_eq!(rig.feed(Input::Timer), [Effect::Water(false)]);
-	}
-
-	#[test]
-	fn the_walk_home_is_never_more_than_three_bursts() {
-		for zone in 0..ZONES {
-			let mut rig = Rig::opening();
-			for _ in 0..zone {
-				rig.feed(Input::Reported(true));
-				rig.timer();
-				rig.feed(Input::Reported(false));
-				rig.timer();
-			}
-			assert_eq!(rig.zone(), Some((zone, ZoneView::Requested)));
-
-			rig.feed(Input::Run(false));
-			let cancelled = rig.now;
-			let effects = rig.finish();
-			assert_eq!(openings(&effects), ZONES - 1 - zone, "cancelled in zone {}", zone + 1);
-			assert_eq!(rig.now - cancelled, (BURST + COOLDOWN) * (ZONES - zone) as u32, "every one of them a burst");
-			assert_eq!(rig.position(), AT_HOME);
-		}
-	}
-
 	// One zone on its own
 
-	/// The steps a tap on zone 3 turns into, from home.
-	const TO_ZONE_3: [(usize, Duration); ZONES] = [(0, BURST), (1, BURST), (2, HOUR), (3, BURST)];
+	/// The steps a tap on zone 3 turns into while the distributor stands on zone 1.
+	const TO_ZONE_3: [(usize, Duration); 3] = [(0, BURST), (1, BURST), (2, HOUR)];
 
 	#[test]
-	fn a_tapped_zone_is_walked_to_watered_for_its_time_and_walked_home_from() {
-		let mut rig = Rig::home();
+	fn a_tapped_zone_is_walked_to_with_bursts_and_watered_for_its_time() {
+		let mut rig = Rig::ready();
 		let start = rig.now;
 
 		assert_eq!(rig.feed(Input::Zone(2)), [saved(Position::Unknown, None), Effect::Sync]);
@@ -1208,23 +1074,23 @@ mod tests {
 			if index + 1 < TO_ZONE_3.len() {
 				assert_eq!(after_cooldown, [Effect::Water(true)]);
 			} else {
-				assert_eq!(after_cooldown, [saved(AT_HOME, None)]);
+				assert_eq!(after_cooldown, [saved(Position::Known(3), None)], "it rests on the zone after");
 			}
 		}
 
 		assert!(rig.idle());
-		assert_eq!(rig.now - start, HOUR + BURST * 3 + COOLDOWN * 4);
+		assert_eq!(rig.now - start, HOUR + BURST * 2 + COOLDOWN * 3);
 	}
 
 	#[test]
 	fn a_tapped_zone_shows_as_waiting_until_its_turn() {
 		use ZoneView::{Off, Requested};
 
-		let mut rig = Rig::home();
+		let mut rig = Rig::ready();
 		rig.feed(Input::Zone(2));
 		let view = rig.controller.view();
 		assert_eq!(view.zones, [Requested, Off, Requested, Off], "the first burst and the tapped zone both wait");
-		assert!(view.run && view.busy, "Run Irrigation is on, so there is something to cancel with");
+		assert!(!view.run && view.busy, "Run Irrigation is the full round, and stays off");
 
 		rig.feed(Input::Reported(false));
 		rig.feed(Input::Reported(true));
@@ -1239,42 +1105,38 @@ mod tests {
 		}
 		assert_eq!(rig.zone(), Some((2, ZoneView::Running { until: rig.now + HOUR })));
 
-		// The zone's step ends with its pause, as in a full run.
 		rig.timer();
 		rig.feed(Input::Reported(false));
-		assert_eq!(rig.controller.view().zones, [Off, Off, Off, Requested], "only the burst home is still to come");
-		rig.timer();
-		let view = rig.controller.view();
-		assert!(!view.run && view.busy, "what was asked for is done, the rest is the walk home");
+		assert_eq!(rig.zone(), None, "nothing follows the tapped zone");
 	}
 
 	#[test]
 	fn a_tapped_zone_waters_for_its_own_time() {
-		let mut rig = Rig::home();
+		let mut rig = Rig::ready();
 		rig.feed(Input::Duration { zone: 1, seconds: 600 });
 		rig.feed(Input::Zone(1));
 		rig.feed(Input::Reported(false));
 
 		let start = rig.now;
 		rig.finish();
-		assert_eq!(rig.now - start, Duration::from_secs(600) + BURST * 3 + COOLDOWN * 4);
-		assert_eq!(rig.position(), AT_HOME);
+		assert_eq!(rig.now - start, Duration::from_secs(600) + BURST + COOLDOWN * 2);
+		assert_eq!(rig.position(), Position::Known(2));
 	}
 
 	#[test]
 	fn a_tapped_zone_is_reached_from_wherever_the_distributor_stands() {
-		let (mut rig, _) = Rig::boot(state(Position::Known(2), Some(Fault::AwayFromHome)));
+		let (mut rig, _) = Rig::boot(state(Position::Known(2), None));
 
 		assert_eq!(rig.feed(Input::Zone(1)), [saved(Position::Unknown, None), Effect::Sync]);
 		let effects = rig.finish();
-		assert_eq!(openings(&effects), 6, "bursts on zones 3, 4 and 1, zone 2 itself, bursts on zones 3 and 4");
-		assert_eq!(effects.last(), Some(&saved(AT_HOME, None)));
+		assert_eq!(openings(&effects), 4, "bursts on zones 3, 4 and 1, then zone 2 itself");
+		assert_eq!(effects.last(), Some(&saved(Position::Known(2), None)));
 	}
 
 	#[test]
 	fn a_zone_tap_that_cannot_be_acted_on_does_nothing_and_springs_back() {
 		let reset = || {
-			let mut rig = Rig::home();
+			let mut rig = Rig::ready();
 			rig.feed(Input::Reset);
 			rig
 		};
@@ -1282,7 +1144,7 @@ mod tests {
 			("the position is unknown", &|| Rig::at(Position::Unknown, Some(Fault::CloseNotConfirmed)), 2),
 			("a run is in flight", &Rig::watering, 2),
 			("a reset is being checked", &reset, 2),
-			("there is no such zone", &Rig::home, ZONES),
+			("there is no such zone", &Rig::ready, ZONES),
 		];
 
 		for (name, rig, zone) in cases {
@@ -1294,27 +1156,8 @@ mod tests {
 	}
 
 	#[test]
-	fn cancelling_a_tapped_zone_walks_home_without_watering_it() {
-		let mut rig = Rig::home();
-		rig.feed(Input::Zone(2));
-		rig.feed(Input::Reported(false));
-
-		rig.feed(Input::Run(false));
-		let view = rig.controller.view();
-		assert!(!view.run);
-		assert_eq!(view.zones[2], ZoneView::Off, "the tapped zone no longer waits");
-
-		let cancelled = rig.now;
-		let effects = rig.finish();
-		assert_eq!(openings(&effects), ZONES - 1);
-		assert_eq!(rig.now - cancelled, (BURST + COOLDOWN) * ZONES as u32, "every one of them a burst");
-		assert_eq!(rig.position(), AT_HOME);
-		assert_eq!(rig.fault(), None);
-	}
-
-	#[test]
 	fn stopping_on_the_way_to_a_tapped_zone_asks_for_no_more_water() {
-		let mut rig = Rig::home();
+		let mut rig = Rig::ready();
 		rig.feed(Input::Zone(2));
 		rig.feed(Input::Reported(false));
 		rig.feed(Input::Reported(true));
@@ -1324,15 +1167,28 @@ mod tests {
 
 		let effects = rig.finish();
 		assert_eq!(openings(&effects), 0);
-		assert_eq!(effects.last(), Some(&saved(Position::Known(1), Some(Fault::AwayFromHome))));
+		assert_eq!(effects.last(), Some(&saved(Position::Known(1), None)));
 	}
 
-	// Emergency stop: no more water at all
+	#[test]
+	fn switching_a_tapped_zone_off_again_just_ends_it() {
+		let mut rig = Rig::ready();
+		rig.feed(Input::Zone(0));
+		rig.feed(Input::Reported(false));
+		rig.feed(Input::Reported(true));
+		rig.pass(Duration::from_secs(600));
+
+		assert_eq!(rig.feed(Input::Stop), [Effect::Water(false)]);
+		assert_eq!(rig.finish(), [saved(Position::Known(1), None)], "one zone further, and nothing wrong");
+		assert!(!rig.controller.view().fault);
+	}
+
+	// Stop: no more water
 
 	#[test]
 	fn stop_before_any_water_was_asked_for_ends_at_once() {
 		let mut rig = Rig::syncing();
-		assert_eq!(rig.feed(Input::Stop), [saved(AT_HOME, None)]);
+		assert_eq!(rig.feed(Input::Stop), [saved(ZONE_1, None)]);
 		assert!(rig.idle());
 	}
 
@@ -1358,8 +1214,8 @@ mod tests {
 			assert_eq!(openings(&effects), 0, "{name}: no more water");
 			assert_eq!(
 				effects.last(),
-				Some(&saved(Position::Known(1), Some(Fault::AwayFromHome))),
-				"{name}: the zone was watered, so the distributor moved on one"
+				Some(&saved(Position::Known(1), None)),
+				"{name}: the zone was watered, so the distributor moved on one, and nothing is wrong"
 			);
 		}
 	}
@@ -1384,18 +1240,27 @@ mod tests {
 	}
 
 	#[test]
-	fn the_run_after_a_stop_walks_home_before_it_waters() {
-		let (mut rig, effects) = Rig::boot(state(Position::Known(2), Some(Fault::AwayFromHome)));
+	fn a_run_starts_where_the_distributor_stands() {
+		let (mut rig, effects) = Rig::boot(state(Position::Known(2), None));
 		assert_eq!(effects, []);
 
-		assert_eq!(rig.feed(Input::Run(true)), [saved(Position::Unknown, None), Effect::Sync]);
+		assert_eq!(rig.feed(Input::Run), [saved(Position::Unknown, None), Effect::Sync]);
 		rig.feed(Input::Reported(false));
 
 		let start = rig.now;
-		let effects = rig.finish();
-		assert_eq!(openings(&effects) + 1, 2 + ZONES, "two bursts home, then four zones");
-		assert_eq!(effects.last(), Some(&saved(AT_HOME, None)));
-		assert_eq!(rig.now - start, (BURST + COOLDOWN) * 2 + (HOUR + COOLDOWN) * ZONES as u32);
+		for zone in [2, 3, 0, 1] {
+			assert_eq!(rig.zone(), Some((zone, ZoneView::Requested)));
+			rig.feed(Input::Reported(true));
+			assert_eq!(rig.zone(), Some((zone, ZoneView::Running { until: rig.now + HOUR })));
+			rig.timer();
+			rig.feed(Input::Reported(false));
+			rig.timer();
+		}
+
+		assert!(rig.idle());
+		assert_eq!(rig.now - start, (HOUR + COOLDOWN) * ZONES as u32, "no time spent getting anywhere first");
+		assert_eq!(rig.position(), Position::Known(2), "after a full round it stands where it started");
+		assert_eq!(rig.fault(), None);
 	}
 
 	// What is not allowed
@@ -1403,42 +1268,41 @@ mod tests {
 	#[test]
 	fn a_run_is_refused_while_the_position_is_unknown() {
 		let mut rig = Rig::at(Position::Unknown, Some(Fault::CloseNotConfirmed));
-		assert_eq!(rig.feed(Input::Run(true)), []);
+		assert_eq!(rig.feed(Input::Run), []);
 		assert!(rig.idle());
 		assert!(!rig.controller.view().run, "the switch springs back");
 	}
 
 	#[test]
-	fn a_run_is_ignored_until_the_walk_home_is_over() {
+	fn a_run_is_ignored_until_a_stop_has_settled() {
 		let mut rig = Rig::watering();
-		rig.feed(Input::Run(false));
+		rig.feed(Input::Stop);
 
-		assert_eq!(rig.feed(Input::Run(true)), []);
+		assert_eq!(rig.feed(Input::Run), []);
 		assert!(!rig.controller.view().run, "the switch springs back");
+		assert_eq!(openings(&rig.finish()), 0, "still only settling");
 
-		assert_eq!(openings(&rig.finish()), ZONES - 1, "still only walking home");
+		assert_eq!(openings(&[rig.feed(Input::Run), rig.finish()].concat()), ZONES, "and then it runs");
 	}
 
 	#[test]
-	fn stop_and_cancel_while_idle_do_nothing() {
-		for input in [Input::Stop, Input::Run(false)] {
-			let mut rig = Rig::home();
-			assert_eq!(rig.feed(input), []);
-			assert_eq!(rig.position(), AT_HOME);
-		}
+	fn a_stop_while_idle_does_nothing() {
+		let mut rig = Rig::ready();
+		assert_eq!(rig.feed(Input::Stop), []);
+		assert_eq!(rig.position(), ZONE_1);
 	}
 
 	// Saving fails
 
 	#[test]
 	fn a_run_that_cannot_be_saved_never_asks_for_water() {
-		let mut rig = Rig::home();
+		let mut rig = Rig::ready();
 		// The daemon stops at the failed `Persist`, so the `Sync` after it never happens.
-		rig.feed(Input::Run(true));
+		rig.feed(Input::Run);
 
 		assert_eq!(rig.feed(Input::PersistFailed), []);
 		assert!(rig.idle());
-		assert_eq!(rig.position(), AT_HOME, "nothing moved");
+		assert_eq!(rig.position(), ZONE_1, "nothing moved");
 		assert_eq!(rig.fault(), Some(Fault::PersistFailed));
 		assert_eq!(rig.controller.deadline(), None);
 	}
@@ -1477,13 +1341,13 @@ mod tests {
 
 	#[test]
 	fn a_zone_time_is_saved_and_shown() {
-		let mut rig = Rig::home();
+		let mut rig = Rig::ready();
 		let effects = rig.feed(Input::Duration { zone: 1, seconds: 1800 });
 		assert_eq!(
 			effects,
 			[Effect::Persist(State {
 				durations: [3600, 1800, 3600, 3600],
-				position: AT_HOME,
+				position: ZONE_1,
 				fault: None,
 			})]
 		);
@@ -1494,7 +1358,7 @@ mod tests {
 	#[test]
 	fn a_zone_time_out_of_range_is_ignored_and_springs_back() {
 		for (zone, seconds) in [(0, 0), (0, 9), (0, 3601), (4, 600)] {
-			let mut rig = Rig::home();
+			let mut rig = Rig::ready();
 			assert_eq!(rig.feed(Input::Duration { zone, seconds }), []);
 			assert_eq!(rig.controller.view().durations, [3600; ZONES]);
 		}
@@ -1511,7 +1375,7 @@ mod tests {
 		rig.finish();
 		assert_eq!(rig.now - start, (HOUR + COOLDOWN) * ZONES as u32);
 
-		rig.feed(Input::Run(true));
+		rig.feed(Input::Run);
 		rig.feed(Input::Reported(false));
 		let start = rig.now;
 		rig.finish();
@@ -1529,11 +1393,11 @@ mod tests {
 		assert_eq!(rig.feed(Input::Reported(false)), []);
 		assert_eq!(rig.controller.deadline(), Some(rig.now + COOLDOWN));
 
-		assert_eq!(rig.timer(), [saved(AT_HOME, None)]);
+		assert_eq!(rig.timer(), [saved(ZONE_1, None)]);
 		let view = rig.controller.view();
 		assert!(!view.reset && !view.fault);
 
-		assert_eq!(openings(&[rig.feed(Input::Run(true)), rig.finish()].concat()), ZONES);
+		assert_eq!(openings(&[rig.feed(Input::Run), rig.finish()].concat()), ZONES);
 	}
 
 	#[test]
@@ -1575,12 +1439,12 @@ mod tests {
 
 	#[test]
 	fn a_run_is_ignored_while_a_reset_is_being_checked() {
-		let mut rig = Rig::home();
+		let mut rig = Rig::ready();
 		rig.feed(Input::Reset);
-		assert_eq!(rig.feed(Input::Run(true)), []);
+		assert_eq!(rig.feed(Input::Run), []);
 		assert!(!rig.controller.busy());
 		assert!(rig.controller.view().reset, "the reset goes on");
-		assert_eq!(rig.finish(), [saved(AT_HOME, None)]);
+		assert_eq!(rig.finish(), [saved(ZONE_1, None)]);
 	}
 
 	// Starting up
@@ -1596,22 +1460,28 @@ mod tests {
 
 		let cases = [
 			Case {
-				name: "at home, all well: touch nothing",
-				on_disk: state(AT_HOME, None),
+				name: "position known, all well: touch nothing",
+				on_disk: state(ZONE_1, None),
 				effects: vec![],
 				fault: None,
 			},
 			Case {
-				name: "at home with an old fault: it is still shown",
-				on_disk: state(AT_HOME, Some(Fault::UnexpectedClose)),
+				name: "position known with an old fault: it is still shown",
+				on_disk: state(ZONE_1, Some(Fault::UnexpectedClose)),
 				effects: vec![],
 				fault: Some(Fault::UnexpectedClose),
 			},
 			Case {
-				name: "known but not home: wait, the next run walks home first",
+				name: "somewhere in the round: touch nothing, the next run starts there",
 				on_disk: state(Position::Known(2), None),
 				effects: vec![],
-				fault: Some(Fault::AwayFromHome),
+				fault: None,
+			},
+			Case {
+				name: "a fault from when zone 1 was home is dropped",
+				on_disk: state(Position::Known(2), Some(Fault::AwayFromHome)),
+				effects: vec![],
+				fault: None,
 			},
 			Case {
 				name: "died mid-run: find out whether the valve is open",
@@ -1681,7 +1551,7 @@ mod tests {
 	}
 
 	#[test]
-	fn an_emergency_stop_does_not_interrupt_making_sure_the_valve_is_closed() {
+	fn a_stop_does_not_interrupt_making_sure_the_valve_is_closed() {
 		let (mut rig, _) = Rig::boot(state(Position::Unknown, None));
 		assert_eq!(rig.feed(Input::Stop), []);
 		assert!(!rig.idle());

@@ -39,7 +39,8 @@ pub enum Fault {
 	PersistFailed,
 	/// The valve closed while a zone was watering.
 	UnexpectedClose,
-	/// The distributor stands on a known zone that is not zone 1.
+	/// No longer raised. Zone 1 used to be home, and resting anywhere else was a fault. A state file written then
+	/// may still say so, and it is dropped when the daemon starts.
 	AwayFromHome,
 	OpenNotConfirmed,
 	CloseNotConfirmed,
@@ -138,7 +139,7 @@ mod tests {
 	use std::sync::atomic::{AtomicU32, Ordering};
 
 	use super::*;
-	use crate::program::HOME;
+	use crate::program::FIRST;
 
 	/// A folder of its own for one test, removed again when the test ends.
 	struct Folder(PathBuf);
@@ -184,7 +185,7 @@ mod tests {
 		let state = State {
 			durations: [600, 1200, 1800, 3600],
 			position: Position::Known(2),
-			fault: Some(Fault::AwayFromHome),
+			fault: Some(Fault::UnexpectedClose),
 		};
 
 		store.save(&state).unwrap();
@@ -199,7 +200,7 @@ mod tests {
 		let mut state = State::new(3600);
 		store.save(&state).unwrap();
 
-		state.position = Position::Known(HOME);
+		state.position = Position::Known(FIRST);
 		state.fault = None;
 		store.save(&state).unwrap();
 		assert_eq!(store.load().unwrap(), Some(state));
@@ -229,11 +230,19 @@ mod tests {
 	}
 
 	#[test]
+	fn a_file_from_when_zone_1_was_home_still_loads() {
+		let folder = Folder::new();
+		let store =
+			folder.write(r#"{ "durations": [60, 60, 60, 60], "position": { "Known": 2 }, "fault": "AwayFromHome" }"#);
+		assert_eq!(store.load().unwrap().unwrap().position, Position::Known(2));
+	}
+
+	#[test]
 	fn a_hand_edited_file_is_accepted() {
 		let folder = Folder::new();
 		let store = folder.write(r#"{ "durations": [60, 60, 60, 60], "position": { "Known": 0 }, "fault": null }"#);
 		let state = store.load().unwrap().unwrap();
 		assert_eq!(state.durations, [60; ZONES]);
-		assert_eq!(state.position, Position::Known(HOME));
+		assert_eq!(state.position, Position::Known(FIRST));
 	}
 }

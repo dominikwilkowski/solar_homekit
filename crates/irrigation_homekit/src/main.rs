@@ -176,16 +176,16 @@ fn asked(write: Write, view: &View) -> Option<Input> {
 	match write {
 		Write::Feedback(open) => Some(Input::Reported(open)),
 		Write::Plumbing(Plumbing::Water, on) => Some(Input::Switched(on)),
-		Write::Run(on) => Some(Input::Run(on)),
+		Write::Run(true) => Some(Input::Run),
+		Write::Zone { zone, on: true } => Some(Input::Zone(zone)),
 		Write::Reset(true) => Some(Input::Reset),
 		Write::Duration { zone, seconds } => Some(Input::Duration { zone, seconds }),
-		Write::Zone { zone, on: true } => Some(Input::Zone(zone)),
-		// Home has no switch for the sprinkler as a whole, so switching off a zone that is running or waiting is
-		// the emergency stop.
+		// One stop, wherever it is asked for: `Run Irrigation` off, a zone that is running or waiting switched off,
+		// or the sprinkler as a whole, which other apps than Home can switch.
+		Write::Run(false) | Write::Enabled(false) => Some(Input::Stop),
 		Write::Zone { zone, on: false } if view.zones.get(zone).is_some_and(|shown| *shown != ZoneView::Off) => {
 			Some(Input::Stop)
 		},
-		Write::Enabled(false) => Some(Input::Stop),
 		// A zone cannot be left out of its round, and the momentary switches are pressed by nobody but us.
 		Write::Zone { .. }
 		| Write::ZoneEnabled { .. }
@@ -219,6 +219,12 @@ mod tests {
 	}
 
 	#[test]
+	fn run_irrigation_on_starts_a_round_and_off_stops() {
+		assert_eq!(asked(Write::Run(true), &view(&[])), Some(Input::Run));
+		assert_eq!(asked(Write::Run(false), &view(&[])), Some(Input::Stop));
+	}
+
+	#[test]
 	fn switching_a_zone_on_asks_for_that_zone_alone() {
 		for zone in 0..ZONES {
 			assert_eq!(asked(Write::Zone { zone, on: true }, &view(&[])), Some(Input::Zone(zone)));
@@ -226,10 +232,10 @@ mod tests {
 	}
 
 	#[test]
-	fn switching_off_a_zone_that_is_running_or_waiting_is_the_emergency_stop() {
+	fn switching_off_a_zone_that_is_running_or_waiting_is_a_stop() {
 		let off = |zone| Write::Zone { zone, on: false };
 
-		let watering_zone_1 = view(&[Input::Run(true), Input::Reported(false), Input::Reported(true)]);
+		let watering_zone_1 = view(&[Input::Run, Input::Reported(false), Input::Reported(true)]);
 		assert_eq!(asked(off(0), &watering_zone_1), Some(Input::Stop));
 
 		let on_the_way_to_zone_3 = view(&[Input::Zone(2), Input::Reported(false), Input::Reported(true)]);
@@ -239,7 +245,7 @@ mod tests {
 
 	#[test]
 	fn switching_off_a_zone_that_is_off_asks_for_nothing() {
-		let watering_zone_1 = view(&[Input::Run(true), Input::Reported(false), Input::Reported(true)]);
+		let watering_zone_1 = view(&[Input::Run, Input::Reported(false), Input::Reported(true)]);
 		for zone in 1..ZONES {
 			assert_eq!(asked(Write::Zone { zone, on: false }, &watering_zone_1), None);
 		}
